@@ -1,3 +1,5 @@
 .vscode
 tmp
 .pagevault.yaml
+_locked/
+_unlocked/

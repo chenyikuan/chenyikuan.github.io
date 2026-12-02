@@ -12,6 +12,7 @@ cd "$SCRIPT_DIR"
 CONFIG_FILE=".pagevault.yaml"
 GLOBAL_CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/pagevault/config.yaml"
 DEFAULT_OUT_DIR="_locked"
+DEFAULT_UNLOCK_DIR="_unlocked"
 PLAIN_DIR="_plaintext"
 
 # 参数数组提前初始化，避免后面被重置
@@ -39,6 +40,61 @@ extract_users() {
          }' "$1"
 }
 
+# 解密到指定目录；成功时把结果路径写入 DECRYPTED_PATH
+decrypt_to_dir() {
+    local src="$1" out_dir="$2" pw_prompt="$3"
+    out_dir="${out_dir%/}"
+
+    if ! grep -qE 'data-pv-v4|data-pv-chunked' "$src"; then
+        err "文件里没有 pagevault 加密内容: $src"
+        return 1
+    fi
+    if grep -q 'data-pv-chunked' "$src"; then
+        err "该文件是 --wrap 整体封装格式，pagevault 命令行无法还原明文"
+        err "请用原始明文文件重新加密，不要对已加密文件直接重跑本脚本"
+        return 1
+    fi
+
+    local decrypt_user=""
+    if pagevault inspect "$src" 2>/dev/null | grep -q 'Mode: *user'; then
+        read -rp "用户名（加密该文件时用的）: " decrypt_user
+    fi
+
+    local decrypt_pw=""
+    while true; do
+        IFS= read -srp "${pw_prompt}: " decrypt_pw; echo ""
+        [[ -n "$decrypt_pw" ]] && break
+        warn "密码不能为空，请重试"
+    done
+
+    mkdir -p "$out_dir"
+    : > "$out_dir/.empty.yaml"
+    grep -Fqx "${out_dir}/" .gitignore 2>/dev/null || echo "${out_dir}/" >> .gitignore
+
+    local dst="$out_dir/$(basename "$src")"
+    rm -f "$dst"
+
+    local unlock_args=(-c "$out_dir/.empty.yaml" -p "$decrypt_pw" -d "$out_dir")
+    [[ -n "$decrypt_user" ]] && unlock_args+=(-u "$decrypt_user")
+
+    local unlock_out
+    if ! unlock_out=$(XDG_CONFIG_HOME="$out_dir/.no-config" pagevault unlock "${unlock_args[@]}" "$src" 2>&1); then
+        echo "$unlock_out"
+        err "解密失败：pagevault unlock 执行出错"
+        return 1
+    fi
+    echo "$unlock_out"
+
+    # pagevault unlock 单文件失败时仍返回 0，必须检查输出和结果文件
+    if grep -q 'Error processing\|Error:' <<< "$unlock_out" \
+       || [[ ! -f "$dst" ]] || grep -q 'data-pv-v4' "$dst"; then
+        err "未能还原明文：用户名或密码不正确，或文件异常"
+        return 1
+    fi
+
+    DECRYPTED_PATH="$dst"
+}
+
 # ---------- 前置检查 ----------
 if ! command -v pagevault >/dev/null 2>&1; then
     err "未检测到 pagevault，请先执行: pip install pagevault"
@@ -48,6 +104,64 @@ fi
 echo "=========================================="
 echo "        pagevault 交互式加密工具"
 echo "=========================================="
+echo ""
+
+# ---------- 0. 选择操作 ----------
+echo "请选择操作："
+echo "  1) 加密页面 [默认]"
+echo "  2) 输入密码解密恢复"
+echo ""
+read -rp "请选择 [默认 1]: " ACTION
+ACTION=${ACTION:-1}
+
+if [[ "$ACTION" == "2" ]]; then
+    info "选择要解密恢复的 HTML 文件"
+
+    mapfile -t DEC_FILES < <(
+        {
+            find . -maxdepth 1 -name '*.html' ! -path './_*'
+            find "$DEFAULT_OUT_DIR" -maxdepth 1 -name '*.html' 2>/dev/null
+        } | sed 's|^\./||' | sort -u
+    )
+    DEC_FILES+=("手动输入路径")
+
+    echo ""
+    i=1
+    for f in "${DEC_FILES[@]}"; do
+        echo "  $i) $f"
+        i=$((i + 1))
+    done
+    echo ""
+    read -rp "请输入编号 [默认 1]: " DEC_CHOICE
+    DEC_CHOICE=${DEC_CHOICE:-1}
+    if [[ "$DEC_CHOICE" =~ ^[0-9]+$ ]] && (( DEC_CHOICE >= 1 && DEC_CHOICE <= ${#DEC_FILES[@]} - 1 )); then
+        DEC_FILE="${DEC_FILES[$((DEC_CHOICE - 1))]}"
+    else
+        read -rp "请输入文件路径: " DEC_FILE
+    fi
+
+    if [[ ! -f "$DEC_FILE" ]]; then
+        err "文件不存在: $DEC_FILE"
+        exit 1
+    fi
+
+    read -rp "解密输出目录 [默认 $DEFAULT_UNLOCK_DIR]: " DEC_OUT_DIR
+    DEC_OUT_DIR="${DEC_OUT_DIR:-$DEFAULT_UNLOCK_DIR}"
+
+    if ! decrypt_to_dir "$DEC_FILE" "$DEC_OUT_DIR" "密码"; then
+        exit 1
+    fi
+    ok "解密完成: $DECRYPTED_PATH"
+
+    read -rp "是否用解密版覆盖原文件 $DEC_FILE？[y/N]: " RESTORE
+    if [[ "$RESTORE" =~ ^[Yy]$ ]]; then
+        cp "$DECRYPTED_PATH" "$DEC_FILE"
+        ok "已恢复: $DEC_FILE"
+    else
+        info "未覆盖原文件，解密结果位于 $DECRYPTED_PATH"
+    fi
+    exit 0
+fi
 echo ""
 
 # ---------- 1. 选择文件 ----------
@@ -80,56 +194,20 @@ ORIGINAL_FILE="$TARGET_FILE"
 ok "已选择: $TARGET_FILE"
 
 # 检测是否为已加密文件
-if grep -qE 'data-pv-v4|data-pv-chunked|data-pagevault-runtime' "$TARGET_FILE" 2>/dev/null; then
+if grep -qE 'data-pv-v4|data-pv-chunked' "$TARGET_FILE" 2>/dev/null; then
     warn "该文件已包含 pagevault 加密内容"
-
-    if grep -q 'data-pv-chunked' "$TARGET_FILE" 2>/dev/null; then
-        err "该文件是 --wrap 整体封装格式，pagevault 命令行无法还原明文"
-        err "请从原始明文文件重新加密，不要对已加密文件直接重跑本脚本"
-        exit 1
-    fi
-
     echo ""
     echo "  1) 用旧密码解密还原明文，再用新密码重新加密（推荐，可以改密码）"
-    echo "  2) 退出，换其他文件（或手工执行 pagevault unlock）"
+    echo "  2) 退出，换其他文件"
     echo ""
     read -rp "请选择 [默认 1]: " ENC_CHOICE
     case "${ENC_CHOICE:-1}" in
         2) exit 0 ;;
         *)
-            if pagevault inspect "$TARGET_FILE" 2>/dev/null | grep -q 'Mode: *user'; then
-                read -rp "旧用户名（加密该文件时用的）: " OLD_USER
-            fi
-            while true; do
-                IFS= read -srp "旧密码（用于解密当前文件）: " OLD_PW; echo ""
-                [[ -n "$OLD_PW" ]] && break
-                warn "密码不能为空，请重试"
-            done
-
-            mkdir -p "$PLAIN_DIR"
-            : > "$PLAIN_DIR/.empty.yaml"
-            grep -q '^_plaintext/$' .gitignore 2>/dev/null || echo '_plaintext/' >> .gitignore
-
-            DECRYPTED="$PLAIN_DIR/$(basename "$TARGET_FILE")"
-            rm -f "$DECRYPTED"
-
-            UNLOCK_ARGS=(-c "$PLAIN_DIR/.empty.yaml" -p "$OLD_PW" -d "$PLAIN_DIR")
-            [[ -n "${OLD_USER:-}" ]] && UNLOCK_ARGS+=(-u "$OLD_USER")
-
-            if ! UNLOCK_OUT=$(XDG_CONFIG_HOME="$PLAIN_DIR/.no-config" pagevault unlock "${UNLOCK_ARGS[@]}" "$TARGET_FILE" 2>&1); then
-                echo "$UNLOCK_OUT"
-                err "解密失败：pagevault unlock 执行出错"
+            if ! decrypt_to_dir "$TARGET_FILE" "$PLAIN_DIR" "旧密码（用于解密当前文件）"; then
                 exit 1
             fi
-            echo "$UNLOCK_OUT"
-
-            # pagevault unlock 单文件失败时仍返回 0，必须检查输出和结果文件
-            if grep -q 'Error processing\|Error:' <<< "$UNLOCK_OUT" \
-               || [[ ! -f "$DECRYPTED" ]] || grep -q 'data-pv-v4' "$DECRYPTED"; then
-                err "未能还原明文：旧用户名/密码不正确，或原文件异常"
-                exit 1
-            fi
-            TARGET_FILE="$DECRYPTED"
+            TARGET_FILE="$DECRYPTED_PATH"
             ok "已还原明文: $TARGET_FILE（接下来设置新密码）"
             ;;
     esac
